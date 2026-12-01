@@ -4,6 +4,12 @@ import { useAuth } from '../context/AuthContext'
 import { getStory, markStoryAsReviewed, getUserVocabulary, addUserVocabulary, deleteUserVocabulary, reorderUserVocabulary, updateUserLanguage } from '../api/stories'
 
 const NO_REVEALS = new Set()
+const NO_STEPS = {}
+
+// Splits a paragraph into sentences at ., ? or ! followed by a space. The pronunciation
+// keeps the original punctuation, so splitting both the same way pairs each sentence
+// with its own pronunciation.
+const splitSentences = (text) => (text || '').trim().split(/(?<=[.!?…]["')\]]?)\s+/).filter(Boolean)
 
 // Repeat drill for a single paragraph, mirroring the phrase cards.
 const REPEAT_TIMES = 20
@@ -124,6 +130,9 @@ export default function StoryDetailPage() {
   // Which paragraphs have been revealed, tagged with the story they belong to so a
   // different story starts covered without resetting state from an effect.
   const [revealed, setRevealed] = useState({ storyID: null, ids: NO_REVEALS })
+  // Sentence-by-sentence reveal: how many sentences of each still-hidden paragraph are shown.
+  const [revealBySentence, setRevealBySentence] = useState(() => localStorage.getItem('rwm_revealBySentence') === 'true')
+  const [sentenceSteps, setSentenceSteps] = useState({ storyID: null, steps: NO_STEPS })
   const [theme, setTheme] = useState(() => localStorage.getItem('rwm_theme') || 'light')
   const [fontSize, setFontSize] = useState(() => Number(localStorage.getItem('rwm_fontSize')) || FONT_DEFAULT)
   const [showSettings, setShowSettings] = useState(false)
@@ -150,8 +159,12 @@ export default function StoryDetailPage() {
   useEffect(() => { localStorage.setItem('rwm_wordClickMode', wordClickMode) }, [wordClickMode])
   useEffect(() => { localStorage.setItem('rwm_recallMode', recallMode) }, [recallMode])
   useEffect(() => { localStorage.setItem('rwm_showPronunciation', showPronunciation) }, [showPronunciation])
+  useEffect(() => { localStorage.setItem('rwm_revealBySentence', revealBySentence) }, [revealBySentence])
 
-  const hideAll = useCallback(() => setRevealed({ storyID: null, ids: NO_REVEALS }), [])
+  const hideAll = useCallback(() => {
+    setRevealed({ storyID: null, ids: NO_REVEALS })
+    setSentenceSteps({ storyID: null, steps: NO_STEPS })
+  }, [])
 
   // Toggling the mode starts the recall over, so a re-entry is never pre-answered.
   const toggleRecallMode = useCallback(() => {
@@ -795,10 +808,27 @@ export default function StoryDetailPage() {
   const revealedIds = revealed.storyID === story?.id ? revealed.ids : NO_REVEALS
   const allRevealed = !!story?.paragraphs?.length && story.paragraphs.every(p => revealedIds.has(p.id))
 
+  const stepsOf = sentenceSteps.storyID === story?.id ? sentenceSteps.steps : NO_STEPS
+  const setStep = (paraID, n) => {
+    const steps = { ...stepsOf }
+    if (n > 0) steps[paraID] = n
+    else delete steps[paraID]
+    setSentenceSteps({ storyID: story.id, steps })
+  }
+
   const revealParagraph = (paraID) => {
     const next = new Set(revealedIds)
     next.add(paraID)
     setRevealed({ storyID: story.id, ids: next })
+    setStep(paraID, 0)
+  }
+
+  // Shows one more sentence; the last one reveals the paragraph as a whole.
+  const revealNextSentence = (p) => {
+    const total = splitSentences(p.content).length
+    const n = (stepsOf[p.id] || 0) + 1
+    if (n >= total) revealParagraph(p.id)
+    else setStep(p.id, n)
   }
   const stopParaRepeat = () => {
     if (repeatTimerRef.current) {
@@ -862,7 +892,10 @@ export default function StoryDetailPage() {
     next.delete(paraID)
     setRevealed({ storyID: story.id, ids: next })
   }
-  const revealAll = () => setRevealed({ storyID: story.id, ids: new Set(story.paragraphs.map(p => p.id)) })
+  const revealAll = () => {
+    setRevealed({ storyID: story.id, ids: new Set(story.paragraphs.map(p => p.id)) })
+    setSentenceSteps({ storyID: null, steps: NO_STEPS })
+  }
 
   const translationFor = useCallback(
     (p) => p.translations?.find(t => t.language === effectiveTransLang)?.content || '',
@@ -1151,6 +1184,17 @@ export default function StoryDetailPage() {
                 {allRevealed ? '🔒 Hide all' : '👁️ Reveal all'}
               </button>
             )}
+            {recallActive && (
+              <button
+                onClick={() => setRevealBySentence(v => !v)}
+                title="Reveal the original one sentence at a time instead of the whole paragraph"
+                className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold border transition-all ${
+                  revealBySentence ? c.chipActive : c.chip
+                }`}
+              >
+                ✂️ By sentence
+              </button>
+            )}
             {hasPronunciation && (
               <button
                 onClick={() => setShowPronunciation(v => !v)}
@@ -1289,7 +1333,14 @@ export default function StoryDetailPage() {
             // In recall mode the Spanish is the prompt and the original text is the answer.
             const promptText = recallActive ? translationFor(p) : ''
             const isHidden = recallActive && !!promptText && !revealedIds.has(p.id)
-            
+            // Sentence-by-sentence reveal only makes sense for paragraphs with more than one.
+            const sentences = isHidden && revealBySentence ? splitSentences(p.content) : []
+            const bySentence = sentences.length > 1
+            const step = bySentence ? (stepsOf[p.id] || 0) : 0
+            const pronSentences = bySentence ? splitSentences(p.pronunciation_es) : []
+            const pronAligned = pronSentences.length === sentences.length
+            const onReveal = bySentence ? () => revealNextSentence(p) : () => revealParagraph(p.id)
+
             // Filter user vocab that exists in THIS paragraph
             const vocabInPara = userVocab.filter(v => 
               p.content.toLowerCase().includes(v.phrase.toLowerCase())
@@ -1303,16 +1354,35 @@ export default function StoryDetailPage() {
                   </span>
 
                   <div className="flex-1">
-                    {isHidden ? (
+                    {isHidden ? (<>
                       <p
-                        onClick={() => revealParagraph(p.id)}
-                        title="Click to reveal the English"
+                        onClick={onReveal}
+                        title={bySentence ? 'Click to reveal the next sentence' : 'Click to reveal the English'}
                         style={{ fontSize: `${fontSize}px` }}
                         className={`leading-relaxed font-serif italic cursor-pointer transition-colors duration-300 ${isActive ? c.paraTextActive : c.paraText}`}
                       >
                         {promptText}
                       </p>
-                    ) : (
+                      {step > 0 && (
+                        <div className="mt-4 space-y-3">
+                          {sentences.slice(0, step).map((s, i) => (
+                            <div key={`sent-${p.id}-${i}`}>
+                              <p
+                                style={{ fontSize: `${fontSize}px` }}
+                                className={`leading-relaxed font-serif ${isActive ? c.paraTextActive : c.paraText}`}
+                              >
+                                {renderHighlightedText(s)}
+                              </p>
+                              {pronAligned && (
+                                <p className={`mt-1 text-sm italic tracking-wide ${c.transText}`}>
+                                  🗣️ {pronSentences[i]}
+                                </p>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </>) : (
                       <p
                         onClick={() => !wordClickActive && isVoiceMode && handleParagraphClick(p.id)}
                         style={{ fontSize: `${fontSize}px` }}
@@ -1332,13 +1402,33 @@ export default function StoryDetailPage() {
                   </div>
 
                   {isHidden && (
-                    <button
-                      onClick={() => revealParagraph(p.id)}
-                      title="Show the English and its pronunciation"
-                      className="flex-shrink-0 flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border transition-all bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700"
-                    >
-                      👁️ Reveal
-                    </button>
+                    <div className="flex flex-col items-stretch gap-1 flex-shrink-0">
+                      <button
+                        onClick={onReveal}
+                        title={bySentence ? 'Show the next sentence and its pronunciation' : 'Show the English and its pronunciation'}
+                        className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border transition-all bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700"
+                      >
+                        {bySentence ? `👁️ Next ${step}/${sentences.length}` : '👁️ Reveal'}
+                      </button>
+                      {bySentence && (
+                        <button
+                          onClick={() => revealParagraph(p.id)}
+                          title="Show the whole paragraph"
+                          className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${c.chip}`}
+                        >
+                          All
+                        </button>
+                      )}
+                      {step > 0 && (
+                        <button
+                          onClick={() => setStep(p.id, 0)}
+                          title="Hide the sentences again"
+                          className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${c.chip}`}
+                        >
+                          🙈
+                        </button>
+                      )}
+                    </div>
                   )}
 
                   {!isHidden && (recallActive || (!isVoiceMode && p.audio_url)) && (
