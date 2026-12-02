@@ -6,10 +6,35 @@ import { getStory, markStoryAsReviewed, getUserVocabulary, addUserVocabulary, de
 const NO_REVEALS = new Set()
 const NO_STEPS = {}
 
-// Splits a paragraph into sentences at ., ? or ! followed by a space. The pronunciation
-// keeps the original punctuation, so splitting both the same way pairs each sentence
-// with its own pronunciation.
-const splitSentences = (text) => (text || '').trim().split(/(?<=[.!?…]["')\]]?)\s+/).filter(Boolean)
+// Splits a paragraph into the saved phrases it contains, in reading order, each with
+// its translation and pronunciation. Text no phrase covers becomes a segment of its own
+// with no translation, so revealing every segment always reveals the whole paragraph.
+const phraseSegments = (content, vocab) => {
+  const lower = content.toLowerCase()
+  const found = vocab
+    .map(v => ({ v, at: lower.indexOf(v.phrase.toLowerCase()) }))
+    .filter(x => x.at >= 0)
+    .sort((a, b) => a.at - b.at)
+  const segs = []
+  const pushGap = (gap) => { if (/\p{L}/u.test(gap)) segs.push({ text: gap.trim(), es: '', pron: '', audioUrl: '' }) }
+  let pos = 0
+  for (const { v, at } of found) {
+    if (at < pos) continue // overlaps a phrase already used
+    pushGap(content.slice(pos, at))
+    segs.push({
+      text: content.slice(at, at + v.phrase.length),
+      es: v.translation_es || '',
+      pron: v.pronunciation_es || '',
+      // The API omits a 0 ms start (the first phrase of a paragraph), so default it.
+      audioUrl: (v.source_end_ms || 0) > (v.source_start_ms || 0) ? v.source_audio_url || '' : '',
+      startMs: v.source_start_ms || 0,
+      endMs: v.source_end_ms || 0,
+    })
+    pos = at + v.phrase.length
+  }
+  pushGap(content.slice(pos))
+  return segs
+}
 
 // Repeat drill for a single paragraph, mirroring the phrase cards.
 const REPEAT_TIMES = 20
@@ -130,9 +155,9 @@ export default function StoryDetailPage() {
   // Which paragraphs have been revealed, tagged with the story they belong to so a
   // different story starts covered without resetting state from an effect.
   const [revealed, setRevealed] = useState({ storyID: null, ids: NO_REVEALS })
-  // Sentence-by-sentence reveal: how many sentences of each still-hidden paragraph are shown.
-  const [revealBySentence, setRevealBySentence] = useState(() => localStorage.getItem('rwm_revealBySentence') === 'true')
-  const [sentenceSteps, setSentenceSteps] = useState({ storyID: null, steps: NO_STEPS })
+  // Phrase-by-phrase reveal: which saved phrases of each still-hidden paragraph are shown.
+  const [revealByPhrase, setRevealByPhrase] = useState(() => localStorage.getItem('rwm_revealByPhrase') === 'true')
+  const [phraseSteps, setPhraseSteps] = useState({ storyID: null, steps: NO_STEPS })
   const [theme, setTheme] = useState(() => localStorage.getItem('rwm_theme') || 'light')
   const [fontSize, setFontSize] = useState(() => Number(localStorage.getItem('rwm_fontSize')) || FONT_DEFAULT)
   const [showSettings, setShowSettings] = useState(false)
@@ -159,11 +184,11 @@ export default function StoryDetailPage() {
   useEffect(() => { localStorage.setItem('rwm_wordClickMode', wordClickMode) }, [wordClickMode])
   useEffect(() => { localStorage.setItem('rwm_recallMode', recallMode) }, [recallMode])
   useEffect(() => { localStorage.setItem('rwm_showPronunciation', showPronunciation) }, [showPronunciation])
-  useEffect(() => { localStorage.setItem('rwm_revealBySentence', revealBySentence) }, [revealBySentence])
+  useEffect(() => { localStorage.setItem('rwm_revealByPhrase', revealByPhrase) }, [revealByPhrase])
 
   const hideAll = useCallback(() => {
     setRevealed({ storyID: null, ids: NO_REVEALS })
-    setSentenceSteps({ storyID: null, steps: NO_STEPS })
+    setPhraseSteps({ storyID: null, steps: NO_STEPS })
   }, [])
 
   // Toggling the mode starts the recall over, so a re-entry is never pre-answered.
@@ -808,27 +833,27 @@ export default function StoryDetailPage() {
   const revealedIds = revealed.storyID === story?.id ? revealed.ids : NO_REVEALS
   const allRevealed = !!story?.paragraphs?.length && story.paragraphs.every(p => revealedIds.has(p.id))
 
-  const stepsOf = sentenceSteps.storyID === story?.id ? sentenceSteps.steps : NO_STEPS
-  const setStep = (paraID, n) => {
+  // Indexes of the phrases shown so far, per hidden paragraph.
+  const stepsOf = phraseSteps.storyID === story?.id ? phraseSteps.steps : NO_STEPS
+  const setShownPhrases = (paraID, shown) => {
     const steps = { ...stepsOf }
-    if (n > 0) steps[paraID] = n
+    if (shown.length > 0) steps[paraID] = shown
     else delete steps[paraID]
-    setSentenceSteps({ storyID: story.id, steps })
+    setPhraseSteps({ storyID: story.id, steps })
   }
 
   const revealParagraph = (paraID) => {
     const next = new Set(revealedIds)
     next.add(paraID)
     setRevealed({ storyID: story.id, ids: next })
-    setStep(paraID, 0)
+    setShownPhrases(paraID, [])
   }
 
-  // Shows one more sentence; the last one reveals the paragraph as a whole.
-  const revealNextSentence = (p) => {
-    const total = splitSentences(p.content).length
-    const n = (stepsOf[p.id] || 0) + 1
-    if (n >= total) revealParagraph(p.id)
-    else setStep(p.id, n)
+  // Shows one phrase. Showing every phrase keeps the rows; only "All" switches to the
+  // whole paragraph.
+  const revealPhrase = (paraID, index) => {
+    const shown = stepsOf[paraID] || []
+    if (!shown.includes(index)) setShownPhrases(paraID, [...shown, index])
   }
   const stopParaRepeat = () => {
     if (repeatTimerRef.current) {
@@ -878,6 +903,45 @@ export default function StoryDetailPage() {
     playOnce()
   }
 
+  // Plays a phrase's clip of the paragraph audio `times` times; shares the repeat drill's
+  // player, so starting one stops the other. `key` identifies the phrase row.
+  const togglePhraseClip = (key, seg, times) => {
+    if (repeatParaId === key) {
+      stopParaRepeat()
+      return
+    }
+    stopParaRepeat()
+    if (audioRef.current) audioRef.current.pause()
+    setPlayingParaId(null)
+    setParaIsPlaying(false)
+
+    const audio = new Audio(seg.audioUrl)
+    repeatAudioRef.current = audio
+    let remaining = times
+    setRepeatParaId(key)
+    setRepeatLeft(remaining)
+
+    const endClip = () => {
+      audio.pause()
+      remaining -= 1
+      setRepeatLeft(remaining)
+      if (remaining <= 0) {
+        stopParaRepeat()
+        return
+      }
+      repeatTimerRef.current = setTimeout(playOnce, REPEAT_PAUSE_MS)
+    }
+    function playOnce() {
+      audio.currentTime = seg.startMs / 1000
+      audio.play()
+        .then(() => { repeatTimerRef.current = setTimeout(endClip, seg.endMs - seg.startMs) })
+        .catch(() => stopParaRepeat())
+    }
+    // Seeking needs the metadata; the first play waits for it.
+    if (audio.readyState >= 1) playOnce()
+    else audio.addEventListener('loadedmetadata', playOnce, { once: true })
+  }
+
   // Leaving the story (or the page) must silence a running repeat drill.
   useEffect(() => () => {
     if (repeatTimerRef.current) clearTimeout(repeatTimerRef.current)
@@ -894,7 +958,7 @@ export default function StoryDetailPage() {
   }
   const revealAll = () => {
     setRevealed({ storyID: story.id, ids: new Set(story.paragraphs.map(p => p.id)) })
-    setSentenceSteps({ storyID: null, steps: NO_STEPS })
+    setPhraseSteps({ storyID: null, steps: NO_STEPS })
   }
 
   const translationFor = useCallback(
@@ -1186,13 +1250,13 @@ export default function StoryDetailPage() {
             )}
             {recallActive && (
               <button
-                onClick={() => setRevealBySentence(v => !v)}
-                title="Reveal the original one sentence at a time instead of the whole paragraph"
+                onClick={() => setRevealByPhrase(v => !v)}
+                title="Reveal the original one saved phrase at a time instead of the whole paragraph"
                 className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold border transition-all ${
-                  revealBySentence ? c.chipActive : c.chip
+                  revealByPhrase ? c.chipActive : c.chip
                 }`}
               >
-                ✂️ By sentence
+                ✂️ By phrase
               </button>
             )}
             {hasPronunciation && (
@@ -1333,18 +1397,16 @@ export default function StoryDetailPage() {
             // In recall mode the Spanish is the prompt and the original text is the answer.
             const promptText = recallActive ? translationFor(p) : ''
             const isHidden = recallActive && !!promptText && !revealedIds.has(p.id)
-            // Sentence-by-sentence reveal only makes sense for paragraphs with more than one.
-            const sentences = isHidden && revealBySentence ? splitSentences(p.content) : []
-            const bySentence = sentences.length > 1
-            const step = bySentence ? (stepsOf[p.id] || 0) : 0
-            const pronSentences = bySentence ? splitSentences(p.pronunciation_es) : []
-            const pronAligned = pronSentences.length === sentences.length
-            const onReveal = bySentence ? () => revealNextSentence(p) : () => revealParagraph(p.id)
-
             // Filter user vocab that exists in THIS paragraph
-            const vocabInPara = userVocab.filter(v => 
+            const vocabInPara = userVocab.filter(v =>
               p.content.toLowerCase().includes(v.phrase.toLowerCase())
             )
+
+            // Phrase-by-phrase reveal needs saved phrases with a translation to use as prompts.
+            const segments = isHidden && revealByPhrase ? phraseSegments(p.content, vocabInPara) : []
+            const byPhrase = segments.length > 1 && segments.some(s => s.es)
+            const shown = byPhrase ? (stepsOf[p.id] || []) : []
+            const onReveal = () => revealParagraph(p.id)
 
             return (
               <div key={`para-${p.id}`} ref={el => { paraRefs.current[p.id] = el }} className={`mb-14 transition-all duration-500 rounded-3xl p-4 -mx-4 ${isActive ? c.paraActive : ''}`}>
@@ -1354,35 +1416,82 @@ export default function StoryDetailPage() {
                   </span>
 
                   <div className="flex-1">
-                    {isHidden ? (<>
+                    {isHidden && byPhrase ? (
+                      // One row per saved phrase: its Spanish is the prompt, a click shows the English.
+                      <div className="space-y-2">
+                        {segments.map((s, i) => {
+                          const isShown = shown.includes(i)
+                          const segKey = `seg-${p.id}-${i}`
+                          const onceKey = `${segKey}-once`
+                          return (
+                            <div
+                              key={segKey}
+                              onClick={() => isShown
+                                ? setShownPhrases(p.id, shown.filter(x => x !== i))
+                                : revealPhrase(p.id, i)}
+                              title={isShown ? 'Click to hide this phrase again' : 'Click to reveal this phrase'}
+                              className={`flex items-start gap-3 rounded-xl border-l-4 px-4 py-2 cursor-pointer transition-all duration-300 ${
+                                isShown ? 'border-emerald-500 hover:border-stone-300' : 'border-stone-300 hover:border-emerald-400'
+                              }`}
+                            >
+                              <div className="flex-1 min-w-0">
+                              {isShown ? (<>
+                                {s.es && <p className={`text-sm italic ${c.transText}`}>{s.es}</p>}
+                                <p
+                                  style={{ fontSize: `${fontSize}px` }}
+                                  className={`leading-relaxed font-serif ${isActive ? c.paraTextActive : c.paraText}`}
+                                >
+                                  {s.text}
+                                </p>
+                                {s.pron && <p className={`mt-0.5 text-sm italic tracking-wide ${c.transText}`}>🗣️ {s.pron}</p>}
+                              </>) : (
+                                <p
+                                  style={{ fontSize: `${fontSize}px` }}
+                                  className={`leading-relaxed font-serif italic ${isActive ? c.paraTextActive : c.paraText}`}
+                                >
+                                  {s.es || '…'}
+                                </p>
+                              )}
+                              </div>
+                              {/* Listening works before revealing too: hear it, then check. */}
+                              {s.audioUrl && (
+                                <div className="flex gap-1 flex-shrink-0">
+                                  <button
+                                    onClick={(e) => { e.stopPropagation(); togglePhraseClip(onceKey, s, 1) }}
+                                    title="Play this phrase"
+                                    className={`w-8 h-8 rounded-lg flex items-center justify-center transition-all border ${
+                                      repeatParaId === onceKey ? 'bg-emerald-600 text-white border-emerald-600' : c.playBtn
+                                    }`}
+                                  >
+                                    <svg className="w-3.5 h-3.5 translate-x-px" fill="currentColor" viewBox="0 0 20 20"><path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM9.555 7.168A1 1 0 008 8v4a1 1 0 001.555.832l3-2a1 1 0 000-1.664l-3-2z" clipRule="evenodd" /></svg>
+                                  </button>
+                                  <button
+                                    onClick={(e) => { e.stopPropagation(); togglePhraseClip(segKey, s, REPEAT_TIMES) }}
+                                    title={`Play this phrase ${REPEAT_TIMES} times`}
+                                    className={`w-8 h-8 rounded-lg flex items-center justify-center transition-all border ${
+                                      repeatParaId === segKey ? 'bg-amber-500 text-white border-amber-500' : c.playBtn
+                                    }`}
+                                  >
+                                    <span className="text-[10px] font-black leading-none">
+                                      {repeatParaId === segKey ? repeatLeft : `×${REPEAT_TIMES}`}
+                                    </span>
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          )
+                        })}
+                      </div>
+                    ) : isHidden ? (
                       <p
                         onClick={onReveal}
-                        title={bySentence ? 'Click to reveal the next sentence' : 'Click to reveal the English'}
+                        title="Click to reveal the English"
                         style={{ fontSize: `${fontSize}px` }}
                         className={`leading-relaxed font-serif italic cursor-pointer transition-colors duration-300 ${isActive ? c.paraTextActive : c.paraText}`}
                       >
                         {promptText}
                       </p>
-                      {step > 0 && (
-                        <div className="mt-4 space-y-3">
-                          {sentences.slice(0, step).map((s, i) => (
-                            <div key={`sent-${p.id}-${i}`}>
-                              <p
-                                style={{ fontSize: `${fontSize}px` }}
-                                className={`leading-relaxed font-serif ${isActive ? c.paraTextActive : c.paraText}`}
-                              >
-                                {renderHighlightedText(s)}
-                              </p>
-                              {pronAligned && (
-                                <p className={`mt-1 text-sm italic tracking-wide ${c.transText}`}>
-                                  🗣️ {pronSentences[i]}
-                                </p>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </>) : (
+                    ) : (
                       <p
                         onClick={() => !wordClickActive && isVoiceMode && handleParagraphClick(p.id)}
                         style={{ fontSize: `${fontSize}px` }}
@@ -1403,14 +1512,17 @@ export default function StoryDetailPage() {
 
                   {isHidden && (
                     <div className="flex flex-col items-stretch gap-1 flex-shrink-0">
-                      <button
-                        onClick={onReveal}
-                        title={bySentence ? 'Show the next sentence and its pronunciation' : 'Show the English and its pronunciation'}
-                        className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border transition-all bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700"
-                      >
-                        {bySentence ? `👁️ Next ${step}/${sentences.length}` : '👁️ Reveal'}
-                      </button>
-                      {bySentence && (
+                      {/* By phrase, each row reveals itself on click; no "next" button. */}
+                      {!byPhrase && (
+                        <button
+                          onClick={onReveal}
+                          title="Show the English and its pronunciation"
+                          className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border transition-all bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700"
+                        >
+                          👁️ Reveal
+                        </button>
+                      )}
+                      {byPhrase && (
                         <button
                           onClick={() => revealParagraph(p.id)}
                           title="Show the whole paragraph"
@@ -1419,10 +1531,10 @@ export default function StoryDetailPage() {
                           All
                         </button>
                       )}
-                      {step > 0 && (
+                      {shown.length > 0 && (
                         <button
-                          onClick={() => setStep(p.id, 0)}
-                          title="Hide the sentences again"
+                          onClick={() => setShownPhrases(p.id, [])}
+                          title="Hide the phrases again"
                           className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${c.chip}`}
                         >
                           🙈
