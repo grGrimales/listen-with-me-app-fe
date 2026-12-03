@@ -146,6 +146,7 @@ export function SetupScreen({ onStart, mode = 'listen', title = 'Zen Mode', icon
       <main className="flex-1 flex flex-col items-center justify-center px-6 py-12 max-w-lg mx-auto w-full gap-8">
         <div className="text-center">
           <p className="text-stone-400 text-sm mt-2">Set up your listening session and relax.</p>
+          <p className="text-stone-500 text-xs mt-1">Only stories you've reviewed at least once are played.</p>
         </div>
 
         {/* Mode: just listen, or read along while listening (/zen/read) */}
@@ -464,7 +465,7 @@ function PlayerScreen({ config, onEnd }) {
           limit: config.infinite ? 0 : config.count,
           sort: config.sort,
         })
-        if (!stories.length) { setError('No stories available with this configuration.'); return }
+        if (!stories.length) { setError('No reviewed stories here yet. Review a story at least once, then come back to relax.'); return }
         setQueue(stories)
       } catch (e) {
         setError(e.message)

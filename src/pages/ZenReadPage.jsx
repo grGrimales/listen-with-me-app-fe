@@ -213,7 +213,7 @@ function ReadPlayer({ config, onEnd }) {
       sort: config.sort,
     })
       .then(stories => {
-        if (!stories.length) { setError('No stories available with this configuration.'); return }
+        if (!stories.length) { setError('No reviewed stories here yet. Review a story at least once, then come back to relax.'); return }
         s.current.queue = stories
         setQueue(stories)
         setTurn(1)
